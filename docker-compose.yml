@@ -1,0 +1,15 @@
+services:
+  moneynote:
+    build: .
+    image: moneynote:latest
+    container_name: moneynote
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data:/app/data            # sqlite + 附件，备份只需复制此目录
+    environment:
+      - TZ=Asia/Shanghai
+      - BASE_CURRENCY=CNY
+      # 留空首次启动会自动生成并持久化；如需固定可取消注释并改成随机串
+      # - JWT_SECRET=change-me-to-a-long-random-string
+    restart: unless-stopped

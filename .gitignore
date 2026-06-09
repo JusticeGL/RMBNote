@@ -1,0 +1,23 @@
+# Go build output
+/moneynote
+*.test
+*.out
+
+# Runtime data (sqlite + attachments)
+/data/
+
+# Node
+web/node_modules/
+web/dist/
+# keep a placeholder so go:embed always has something to embed
+!web/dist/
+!web/dist/index.html
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+# Claude Code local settings (machine-specific)
+.claude/settings.local.json
