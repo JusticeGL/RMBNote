@@ -4,6 +4,7 @@ import (
 	"log"
 
 	"moneynote/internal/config"
+	"moneynote/internal/cron"
 	"moneynote/internal/db"
 	"moneynote/internal/server"
 	"moneynote/internal/service"
@@ -28,6 +29,9 @@ func main() {
 		log.Fatalf("resolve jwt secret: %v", err)
 	}
 	auth := service.NewAuthService(database, secret, cfg.TokenTTL)
+
+	// Background maintenance: daily net-worth snapshot, recurring txns, FX refresh.
+	cron.New(database, cfg.BaseCurrency).Start()
 
 	engine := server.New(cfg, database, auth)
 	log.Printf("MoneyNote listening on %s (base currency: %s)", cfg.Addr, cfg.BaseCurrency)

@@ -12,8 +12,6 @@ import (
 
 // New builds the Gin engine with API routes and the embedded SPA.
 func New(cfg *config.Config, db *gorm.DB, auth *service.AuthService) *gin.Engine {
-	_ = cfg
-	_ = db
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.New()
 	r.Use(gin.Logger(), gin.Recovery())
@@ -28,8 +26,9 @@ func New(cfg *config.Config, db *gorm.DB, auth *service.AuthService) *gin.Engine
 
 	protected := api.Group("")
 	protected.Use(middleware.Auth(auth))
+	protected.GET("/auth/me", authHandler.Me)
 	protected.POST("/auth/pin", authHandler.ChangePIN)
-	// Future protected routes (accounts, transactions, ...) mount here.
+	registerAPI(protected, db, cfg.BaseCurrency)
 
 	mountStatic(r)
 	return r

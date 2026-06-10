@@ -1,61 +1,114 @@
 <script setup lang="ts">
-import { useRouter } from 'vue-router'
-import { useAuthStore } from '../stores/auth'
+import { computed, onMounted, ref } from 'vue'
+import { api } from '../api/resources'
+import { fmtMoney, monthStr } from '../utils/money'
+import BarChart from '../components/BarChart.vue'
+import DonutChart from '../components/DonutChart.vue'
+import LineChart from '../components/LineChart.vue'
+import type { Budget, CategorySlice, MonthFlow, NetSnapshot, Overview } from '../types'
 
-const auth = useAuthStore()
-const router = useRouter()
+const overview = ref<Overview | null>(null)
+const trend = ref<MonthFlow[]>([])
+const cats = ref<CategorySlice[]>([])
+const snaps = ref<NetSnapshot[]>([])
+const budgets = ref<Budget[]>([])
+const loading = ref(true)
 
-function lock() {
-  auth.logout()
-  router.push('/login')
+const trendLabels = computed(() => trend.value.map((m) => m.month))
+const trendIncome = computed(() => trend.value.map((m) => m.income))
+const trendExpense = computed(() => trend.value.map((m) => m.expense))
+
+const donutData = computed(() =>
+  cats.value.map((c) => ({ label: c.categoryName, value: c.total })),
+)
+
+const linePoints = computed(() =>
+  snaps.value.map((s) => ({ date: s.date, value: s.netWorthBase })),
+)
+
+function pct(b: Budget): number {
+  if (!b.amount) return 0
+  return Math.min(100, Math.round(((b.spent || 0) / b.amount) * 100))
 }
+
+onMounted(async () => {
+  try {
+    const [ov, tr, ct, sn, bg] = await Promise.all([
+      api.overview(),
+      api.trend(6),
+      api.categoryBreakdown('expense'),
+      api.networthSeries(),
+      api.budgets(monthStr()),
+    ])
+    overview.value = ov
+    trend.value = tr
+    cats.value = ct
+    snaps.value = sn
+    budgets.value = bg
+  } finally {
+    loading.value = false
+  }
+})
 </script>
 
 <template>
-  <div class="page">
-    <header class="bar">
-      <h2>MoneyNote 家庭账本</h2>
-      <button class="lock" @click="lock">锁定</button>
-    </header>
-    <main class="content">
-      <p class="ok">骨架已就绪 ✅</p>
-      <p class="muted">下一步 (M2)：账户管理、记一笔（收入/支出/转账）、分类与成员。</p>
-    </main>
+  <div class="container">
+    <div class="row between">
+      <h1 class="page-title">概览</h1>
+      <span class="muted" style="font-size: 13px">{{ overview?.month }}</span>
+    </div>
+
+    <div class="card" v-if="overview">
+      <div class="stat-label">净资产（折 CNY）</div>
+      <div class="stat" style="font-size: 30px; color: var(--brand)">
+        {{ fmtMoney(overview.netWorth.netWorthBase) }}
+      </div>
+      <div class="stat-grid" style="margin-top: 14px">
+        <div>
+          <div class="stat-label">本月收入</div>
+          <div class="stat amt-income" style="font-size: 18px">
+            {{ fmtMoney(overview.monthIncome) }}
+          </div>
+        </div>
+        <div>
+          <div class="stat-label">本月支出</div>
+          <div class="stat amt-expense" style="font-size: 18px">
+            {{ fmtMoney(overview.monthExpense) }}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card" v-if="trend.length">
+      <div class="section-title" style="margin-top: 0">收支趋势</div>
+      <BarChart :labels="trendLabels" :income="trendIncome" :expense="trendExpense" />
+    </div>
+
+    <div class="card" v-if="cats.length">
+      <div class="section-title" style="margin-top: 0">本月支出构成</div>
+      <DonutChart :data="donutData" />
+    </div>
+
+    <div class="card" v-if="linePoints.length > 1">
+      <div class="section-title" style="margin-top: 0">净资产走势</div>
+      <LineChart :points="linePoints" />
+    </div>
+
+    <div class="card" v-if="budgets.length">
+      <div class="section-title" style="margin-top: 0">本月预算</div>
+      <div v-for="b in budgets" :key="b.id" style="margin-bottom: 12px">
+        <div class="row between" style="font-size: 14px">
+          <span>{{ b.categoryName }}</span>
+          <span class="mono muted">
+            {{ fmtMoney(b.spent || 0) }} / {{ fmtMoney(b.amount) }}
+          </span>
+        </div>
+        <div class="bar" :class="{ over: (b.spent || 0) > b.amount }" style="margin-top: 5px">
+          <span :style="{ width: pct(b) + '%' }"></span>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="loading" class="empty">加载中…</div>
   </div>
 </template>
-
-<style scoped>
-.page {
-  max-width: 960px;
-  margin: 0 auto;
-  padding: 16px;
-}
-.bar {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  border-bottom: 1px solid #eee;
-  padding-bottom: 12px;
-}
-h2 {
-  font-size: 18px;
-  margin: 0;
-}
-.lock {
-  padding: 6px 14px;
-  border: 1px solid #ddd;
-  background: #fff;
-  border-radius: 6px;
-  cursor: pointer;
-}
-.content {
-  padding: 24px 0;
-}
-.ok {
-  font-size: 16px;
-  color: var(--brand);
-}
-.muted {
-  color: var(--muted);
-}
-</style>

@@ -1,8 +1,10 @@
 package db
 
 import (
+	"errors"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -17,7 +19,64 @@ func Seed(gdb *gorm.DB, baseCurrency string) error {
 	if err := seedBaseRate(gdb, baseCurrency); err != nil {
 		return err
 	}
-	return seedCategories(gdb)
+	if err := seedCategories(gdb); err != nil {
+		return err
+	}
+	return seedMemberCredentials(gdb)
+}
+
+// seedMemberCredentials sets up the two fixed per-member login PINs:
+// 4862 → 哈基米, 1793 → 米基哈. Idempotent: members are matched by name and a
+// credential is only created when one does not already exist for that member.
+func seedMemberCredentials(gdb *gorm.DB) error {
+	defaults := []struct {
+		name string
+		pin  string
+	}{
+		{"哈基米", "4862"},
+		{"米基哈", "1793"},
+	}
+	for i, d := range defaults {
+		member, err := ensureMember(gdb, d.name, i)
+		if err != nil {
+			return err
+		}
+		var count int64
+		if err := gdb.Model(&model.MemberCredential{}).
+			Where("member_id = ?", member.ID).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			continue
+		}
+		hash, err := bcrypt.GenerateFromPassword([]byte(d.pin), bcrypt.DefaultCost)
+		if err != nil {
+			return err
+		}
+		if err := gdb.Create(&model.MemberCredential{
+			MemberID: member.ID,
+			PINHash:  string(hash),
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func ensureMember(gdb *gorm.DB, name string, sort int) (*model.Member, error) {
+	var m model.Member
+	err := gdb.Where("name = ?", name).First(&m).Error
+	if err == nil {
+		return &m, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+	m = model.Member{Name: name, Sort: sort}
+	if err := gdb.Create(&m).Error; err != nil {
+		return nil, err
+	}
+	return &m, nil
 }
 
 func seedCurrencies(gdb *gorm.DB) error {

@@ -18,9 +18,13 @@ func Auth(auth *service.AuthService) gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "error": "缺少认证令牌"})
 			return
 		}
-		if err := auth.ParseToken(token); err != nil {
+		claims, err := auth.ParseToken(token)
+		if err != nil {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"success": false, "error": "认证令牌无效或已过期"})
 			return
+		}
+		if claims.MemberID != 0 {
+			c.Set("memberId", claims.MemberID)
 		}
 		c.Next()
 	}

@@ -48,5 +48,8 @@ func Migrate(gdb *gorm.DB) error {
 		&model.Transaction{},
 		&model.Holding{},
 		&model.NetSnapshot{},
+		&model.Budget{},
+		&model.Recurring{},
+		&model.MemberCredential{},
 	)
 }

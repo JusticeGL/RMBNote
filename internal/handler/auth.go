@@ -45,22 +45,22 @@ func (h *AuthHandler) Setup(c *gin.Context) {
 		fail(c, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	token, err := h.auth.Setup(req.PIN)
+	res, err := h.auth.Setup(req.PIN)
 	if err != nil {
 		fail(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	ok(c, gin.H{"token": token})
+	ok(c, gin.H{"token": res.Token, "member": res.Member})
 }
 
-// Login verifies a PIN and returns a token.
+// Login verifies a PIN and returns a token plus the matched member (if any).
 func (h *AuthHandler) Login(c *gin.Context) {
 	var req pinRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		fail(c, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	token, err := h.auth.Login(req.PIN)
+	res, err := h.auth.Login(req.PIN)
 	if err != nil {
 		status := http.StatusUnauthorized
 		if errors.Is(err, service.ErrLocked) {
@@ -69,7 +69,21 @@ func (h *AuthHandler) Login(c *gin.Context) {
 		fail(c, status, err.Error())
 		return
 	}
-	ok(c, gin.H{"token": token})
+	ok(c, gin.H{"token": res.Token, "member": res.Member})
+}
+
+// Me returns the member associated with the current token (null for family).
+func (h *AuthHandler) Me(c *gin.Context) {
+	var member *service.MemberInfo
+	if v, exists := c.Get("memberId"); exists {
+		m, err := h.auth.Member(v.(uint))
+		if err != nil {
+			fail(c, http.StatusInternalServerError, err.Error())
+			return
+		}
+		member = m
+	}
+	ok(c, gin.H{"member": member})
 }
 
 // ChangePIN updates the PIN after verifying the old one.

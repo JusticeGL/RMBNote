@@ -8,9 +8,30 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
+
+	"moneynote/internal/model"
 )
 
 const settingPINHash = "pin_hash"
+
+// Claims is the JWT payload. MemberID is non-zero when the user logged in with
+// a per-member PIN, so their entries can be auto-attributed.
+type Claims struct {
+	MemberID uint `json:"mid,omitempty"`
+	jwt.RegisteredClaims
+}
+
+// MemberInfo identifies the logged-in member (nil/zero for family logins).
+type MemberInfo struct {
+	ID   uint   `json:"id"`
+	Name string `json:"name"`
+}
+
+// LoginResult is returned on a successful login.
+type LoginResult struct {
+	Token  string      `json:"token"`
+	Member *MemberInfo `json:"member"`
+}
 
 const (
 	maxFailures = 5
@@ -43,48 +64,107 @@ func NewAuthService(db *gorm.DB, secret string, ttl time.Duration) *AuthService 
 	return &AuthService{db: db, secret: []byte(secret), ttl: ttl}
 }
 
-// IsConfigured reports whether a PIN has been set.
+// IsConfigured reports whether any login is possible: a family PIN or at least
+// one per-member credential (the latter is always seeded).
 func (s *AuthService) IsConfigured() (bool, error) {
-	_, ok, err := GetSetting(s.db, settingPINHash)
-	return ok, err
+	if _, ok, err := GetSetting(s.db, settingPINHash); err != nil {
+		return false, err
+	} else if ok {
+		return true, nil
+	}
+	var n int64
+	if err := s.db.Model(&model.MemberCredential{}).Count(&n).Error; err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
-// Setup sets the initial PIN. It fails if one already exists.
-func (s *AuthService) Setup(pin string) (string, error) {
+// Setup sets the initial family PIN. It fails if the system is already usable —
+// i.e. a family PIN or any per-member credential already exists — so the public
+// setup endpoint cannot be abused to mint a privileged token on a live install.
+func (s *AuthService) Setup(pin string) (*LoginResult, error) {
 	if !validPIN(pin) {
-		return "", ErrBadPINFormat
+		return nil, ErrBadPINFormat
 	}
-	ok, err := s.IsConfigured()
-	if err != nil {
-		return "", err
-	}
-	if ok {
-		return "", ErrAlreadyConfigured
+	if configured, err := s.IsConfigured(); err != nil {
+		return nil, err
+	} else if configured {
+		return nil, ErrAlreadyConfigured
 	}
 	if err := s.storePIN(pin); err != nil {
-		return "", err
+		return nil, err
 	}
-	return s.issueToken()
+	token, err := s.issueToken(0)
+	if err != nil {
+		return nil, err
+	}
+	return &LoginResult{Token: token}, nil
 }
 
-// Login verifies a PIN and returns a signed token on success.
-func (s *AuthService) Login(pin string) (string, error) {
+// Login verifies a PIN. A per-member PIN yields a member-scoped token; the
+// family PIN yields an unattributed token.
+func (s *AuthService) Login(pin string) (*LoginResult, error) {
 	if s.isLocked() {
-		return "", ErrLocked
+		return nil, ErrLocked
 	}
-	hash, ok, err := GetSetting(s.db, settingPINHash)
+	// Per-member credentials take precedence.
+	if member, ok, err := s.matchMember(pin); err != nil {
+		return nil, err
+	} else if ok {
+		s.resetFailures()
+		token, err := s.issueToken(member.ID)
+		if err != nil {
+			return nil, err
+		}
+		return &LoginResult{Token: token, Member: member}, nil
+	}
+	// Fall back to the family/master PIN.
+	if hash, ok, err := GetSetting(s.db, settingPINHash); err != nil {
+		return nil, err
+	} else if ok && bcrypt.CompareHashAndPassword([]byte(hash), []byte(pin)) == nil {
+		s.resetFailures()
+		token, err := s.issueToken(0)
+		if err != nil {
+			return nil, err
+		}
+		return &LoginResult{Token: token}, nil
+	}
+	s.recordFailure()
+	return nil, ErrInvalidPIN
+}
+
+// matchMember returns the member whose credential matches the PIN, if any.
+func (s *AuthService) matchMember(pin string) (*MemberInfo, bool, error) {
+	var creds []model.MemberCredential
+	if err := s.db.Find(&creds).Error; err != nil {
+		return nil, false, err
+	}
+	for _, c := range creds {
+		if bcrypt.CompareHashAndPassword([]byte(c.PINHash), []byte(pin)) == nil {
+			var m model.Member
+			if err := s.db.First(&m, c.MemberID).Error; err != nil {
+				return nil, false, err
+			}
+			return &MemberInfo{ID: m.ID, Name: m.Name}, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+// Member looks up a member by id for the /auth/me endpoint.
+func (s *AuthService) Member(id uint) (*MemberInfo, error) {
+	if id == 0 {
+		return nil, nil
+	}
+	var m model.Member
+	err := s.db.First(&m, id).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if !ok {
-		return "", ErrNotConfigured
-	}
-	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(pin)) != nil {
-		s.recordFailure()
-		return "", ErrInvalidPIN
-	}
-	s.resetFailures()
-	return s.issueToken()
+	return &MemberInfo{ID: m.ID, Name: m.Name}, nil
 }
 
 // ChangePIN replaces the PIN after verifying the old one.
@@ -105,15 +185,19 @@ func (s *AuthService) ChangePIN(oldPIN, newPIN string) error {
 	return s.storePIN(newPIN)
 }
 
-// ParseToken validates a signed token, returning an error if invalid/expired.
-func (s *AuthService) ParseToken(tokenStr string) error {
-	_, err := jwt.ParseWithClaims(tokenStr, &jwt.RegisteredClaims{}, func(t *jwt.Token) (any, error) {
+// ParseToken validates a signed token and returns its claims.
+func (s *AuthService) ParseToken(tokenStr string) (*Claims, error) {
+	claims := &Claims{}
+	_, err := jwt.ParseWithClaims(tokenStr, claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, errors.New("unexpected signing method")
 		}
 		return s.secret, nil
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	return claims, nil
 }
 
 func (s *AuthService) storePIN(pin string) error {
@@ -124,12 +208,15 @@ func (s *AuthService) storePIN(pin string) error {
 	return SetSetting(s.db, settingPINHash, string(hash))
 }
 
-func (s *AuthService) issueToken() (string, error) {
+func (s *AuthService) issueToken(memberID uint) (string, error) {
 	now := time.Now()
-	claims := jwt.RegisteredClaims{
-		Subject:   "family",
-		IssuedAt:  jwt.NewNumericDate(now),
-		ExpiresAt: jwt.NewNumericDate(now.Add(s.ttl)),
+	claims := Claims{
+		MemberID: memberID,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "family",
+			IssuedAt:  jwt.NewNumericDate(now),
+			ExpiresAt: jwt.NewNumericDate(now.Add(s.ttl)),
+		},
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(s.secret)
 }
